@@ -228,6 +228,8 @@ with (
 
     # A malformed row must stop before advancing the cursor, even in a mixed batch.
     pos = path.stat().st_size
+    answer("first")
+    good_end = path.stat().st_size
     for stamp, block, phase in [
         ("", dict(type="text", text="lost"), "final_answer"),
         ("2026-02-01", dict(type="output_text_v2", value="lost"), "final_answer"),
@@ -241,7 +243,25 @@ with (
         assert b"issue=transcript" in run("status").stdout
         assert len(posts) == before
         with path.open("r+b") as f:
-            f.truncate(pos)
+            f.truncate(good_end)
+    user = dict(type="UserMessage", content=[dict(type="local_image", path="ignored"),
+                                             dict(type="image", url="ignored"),
+                                             dict(type="text",text="second")])
+    add("future_event",type="item_completed",item=user)
+    assert run("tick",path,check=False).returncode
+    assert db.execute("select pos from sessions").fetchone() == (pos,)
+    assert len(posts) == before
+    with path.open("r+b") as f:
+        f.truncate(good_end)
+    status="completed"
+    add("event_msg",type="item_completed",item=user)
+    tick()
+    tick()
+    tick()
+    assert len(posts)==before+1
+    recovered = posts[-1]["items"][0]["content"]
+    assert [json.loads(row)["content"] for row in recovered.splitlines()]==["answer first","second"]
+    before=len(posts)
     add("unrelated_technical_event")
     tick()
     assert b"issue=transcript" not in run("status").stdout

@@ -82,6 +82,17 @@ with tempfile.TemporaryDirectory() as tmp:
         assert json.loads(result.stdout) == dict(hookSpecificOutput=output["hookSpecificOutput"])
         assert b"issue=hook" not in run("status").stdout
         assert "DO_NOT_LOG" not in (root/f"last-{mode}.json").read_text()
+    db.execute("CREATE TRIGGER fail_health BEFORE DELETE ON issues WHEN OLD.kind='hook' BEGIN SELECT RAISE(ABORT,'synthetic'); END")
+    for mode in ["start","prompt"]:
+        db.execute("insert or ignore into issues(kind,subject) values('hook',?)",(mode,))
+        db.commit()
+        result = run("hook",mode,data=data)
+        assert result.returncode==0 and json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]=="retained context"
+        assert b"could not record hook health" in result.stderr
+    db.execute("DROP TRIGGER fail_health")
+    db.commit()
+    for mode in ["prompt","start"]:
+        assert run("hook",mode,data=data).returncode == 0
     assert run("hook","stop",data=data).returncode
     assert b"issue=hook subject=stop" in run("status").stdout
     path = sessions / f"rollout-{sid}.jsonl"

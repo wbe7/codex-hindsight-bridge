@@ -190,11 +190,18 @@ pub fn scan(path: &Path, start: u64, guard: &str, since: &str) -> Result<Option<
         .and_then(|s| s.split('.').nth(1)?.parse::<u32>().ok())
         .is_some_and(|v| v < 100);
     let modern = if old {
-        reader
-            .by_ref()
-            .lines()
-            .map_while(Result::ok)
-            .any(|s| s.contains("\"UserMessage\""))
+        let mut found = false;
+        for line in reader.by_ref().lines() {
+            let line = line?;
+            if line.contains("\"UserMessage\"") {
+                let event: Value = serde_json::from_str(&line)?;
+                if event["payload"]["item"]["type"] == "UserMessage" {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        found
     } else {
         true
     };
@@ -211,6 +218,18 @@ pub fn scan(path: &Path, start: u64, guard: &str, since: &str) -> Result<Option<
         end += n as u64;
         let v: Value = serde_json::from_str(&line)?;
         let p = &v["payload"];
+        if p["item"]["type"] == "UserMessage" && p["type"] != "item_started" {
+            ensure!(
+                modern && v["type"] == "event_msg" && p["type"] == "item_completed",
+                "unknown user message envelope"
+            );
+        }
+        if p["role"] == "assistant" || (!modern && p["role"] == "user") {
+            ensure!(
+                v["type"] == "response_item" && p["type"] == "message",
+                "unknown message envelope"
+            );
+        }
         let blocks = if v["type"] == "response_item"
             && p["type"] == "message"
             && (p["role"] == "assistant" || (!modern && p["role"] == "user"))

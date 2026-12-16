@@ -46,10 +46,18 @@ fn mark(mode: &str, input: &str, outcome: &str) {
 pub fn hook(c: &Value, mode: &str) -> Result<()> {
     ensure!(matches!(mode, "start" | "prompt" | "stop"), "invalid hook");
     let result = run_hook(c, mode);
-    if let Ok(db) = store::open(c) {
-        health::issue(&db, "hook", mode, result.is_err())?;
+    if result.is_err() || mode != "start" {
+        record_hook(c, mode, result.is_err());
     }
     result
+}
+fn record_hook(c: &Value, mode: &str, bad: bool) {
+    if store::open(c)
+        .and_then(|db| health::issue(&db, "hook", mode, bad))
+        .is_err()
+    {
+        eprintln!("could not record hook health");
+    }
 }
 fn run_hook(c: &Value, mode: &str) -> Result<()> {
     let input = std::io::read_to_string(std::io::stdin())?;
@@ -114,10 +122,8 @@ fn run_hook(c: &Value, mode: &str) -> Result<()> {
             ),
         "invalid recall output"
     );
-    if mode == "start"
-        && let Ok(db) = store::open(c)
-    {
-        health::issue(&db, "hook", mode, false)?;
+    if mode == "start" {
+        record_hook(c, mode, false);
     }
     let had_notice = v.get("systemMessage").is_some();
     quiet(&mut v);
