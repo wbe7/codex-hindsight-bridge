@@ -23,6 +23,26 @@ fn quiet(v: &mut Value) {
         }
     }
 }
+// One local marker per mode. Never write hook input, returned context or previews.
+fn mark(mode: &str, input: &str, outcome: &str) {
+    let Ok(v) = serde_json::from_str::<Value>(input) else {
+        return;
+    };
+    let Some(id) = v["session_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return;
+    };
+    let dir = root();
+    let tmp = dir.join(format!(".hook-{}", Uuid::new_v4()));
+    let marker =
+        json!({"version":env!("CARGO_PKG_VERSION"),"session_id":id.to_string(),"outcome":outcome});
+    if fs::write(&tmp, marker.to_string()).is_ok() {
+        let _ = fs::rename(tmp, dir.join(format!("last-{mode}.json")));
+    }
+}
+
 pub fn hook(c: &Value, mode: &str) -> Result<()> {
     let input = std::io::read_to_string(std::io::stdin())?;
     if mode == "stop" {
@@ -31,6 +51,7 @@ pub fn hook(c: &Value, mode: &str) -> Result<()> {
             let db = store::open(c)?;
             db.execute("INSERT OR IGNORE INTO events VALUES(?)", [path])?;
             let _ = UnixDatagram::unbound()?.send_to(b"sync", socket());
+            mark(mode, &input, "registered");
         }
         return Ok(());
     }
@@ -52,10 +73,21 @@ pub fn hook(c: &Value, mode: &str) -> Result<()> {
     let out = child.wait_with_output()?;
     ensure!(out.status.success(), "recall hook failed");
     if out.stdout.iter().all(u8::is_ascii_whitespace) {
+        mark(mode, &input, "empty");
         return Ok(());
     }
     let mut v: Value = serde_json::from_slice(&out.stdout)?;
+    let had_notice = v.get("systemMessage").is_some();
     quiet(&mut v);
+    mark(
+        mode,
+        &input,
+        if had_notice && v.get("systemMessage").is_none() {
+            "suppressed"
+        } else {
+            "passed"
+        },
+    );
     if mode == "start"
         && v.get("systemMessage").is_none()
         && let Ok(db) = store::open(c)

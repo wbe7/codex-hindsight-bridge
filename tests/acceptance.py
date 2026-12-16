@@ -158,10 +158,31 @@ with (
     add("response_item", type="function_call", name="DO_NOT_SEND")
     tick()
     assert len(posts) == 12
+    def assistant(text):
+        add("response_item", type="message", role="assistant", phase="commentary",
+            content=[dict(type="output_text", text=text)])
+
+    hidden = ("<heartbeat><automation_id>DO_NOT_SEND</automation_id>"
+              "<decision>DONT_NOTIFY</decision><message>Useful</message></heartbeat>")
+    assistant('::browser-complete{title="DO_NOT_SEND"}')
+    assistant(hidden)
+    tick()
+    tick()
+    assert len(posts) == 12
+    assert db.execute("select pos,unknown from sessions").fetchone() == (path.stat().st_size, 0)
+    assistant(hidden.replace("DONT_NOTIFY", "NOTIFY"))
+    assistant("Result\n<oai-mem-citation><citation_entries>DO_NOT_SEND</citation_entries></oai-mem-citation>")
+    tick()
+    tick()
+    tick()
+    assert len(posts) == 13 and "DO_NOT_SEND" not in str(posts)
+    item = posts[-1]["items"][0]
+    assert item["update_mode"] == "append" and item["document_id"] == "conversation:" + sid
+    assert [json.loads(line)["content"] for line in item["content"].splitlines()] == ["Useful", "Result"]
     with path.open("a") as f:
         f.write('{"type":"other"')
     tick()
-    assert len(posts) == 12
+    assert len(posts) == 13
     with path.open("a") as f:
         f.write("}\n")
     answer(10)

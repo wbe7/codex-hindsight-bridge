@@ -7,11 +7,14 @@ The official coding-agents package still performs recall. Two small wrappers rem
 ## What is captured
 
 * Canonical UserMessage text plus assistant commentary and final answers with their original timestamps. Old clients below 0.100 have a fallback for user response items.
+* Standalone browser completion directives and hidden automation updates are skipped. A visible standalone notification retains its message. With an accompanying full response, the response takes precedence over the notification preview. The filter strips trailing internal citations and turns recognized question replies into readable question and answer pairs with Russian labels. Unrecognized formats are kept for compatibility.
 * Only user and assistant roles are serialized. The reference is stored in the document ID, context and metadata. The worker never sends a system header, tool events, argument objects, results, reasoning items or developer prompts.
 * Recognized top-level CLI, exec and desktop rollouts are eligible. Subagents, agent-created threads, marked forks and unknown session sources are skipped. Images and other non-text blocks are skipped. Known memory markup is stripped.
 * Text typed by a user or quoted by the assistant is still text. This is not a secret scrubber. Anything intentionally included in conversation text may be retained.
 
 **Scope:** the watcher operates across the entire configured sessions directory, including new local CLI executions, even if a Stop event is missing. Use only where all eligible sessions belong in the same bank. Per-project opt-in, opt-out, routing, custom retain templates, private sessions and multiple users are outside this release's scope. Do not use it when that scope conflicts with your privacy settings. Other MCP writes and third-party imports are separate.
+
+Starting in 0.1.1, each successful hook replaces its own private local marker (last-start.json, last-prompt.json or last-stop.json) in the bridge directory. Check its modification time, session UUID, version and outcome to identify the latest invocation. No conversation text is logged there. An older open chat may still use a previously loaded command. Existing queued payloads and server history are left untouched.
 
 ## Requirements
 

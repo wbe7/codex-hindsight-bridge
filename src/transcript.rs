@@ -11,23 +11,77 @@ fn clean(text: &str) -> String {
     let re=BLOCK.get_or_init(||Regex::new(r"(?s)<(?:hindsight_(?:memory|memories|bank|pages|page_refresh|knowledge|knowledge_refresh)|relevant_memories|hook_prompt|task-notification|system-reminder)\b.*?</(?:hindsight_(?:memory|memories|bank|pages|page_refresh|knowledge|knowledge_refresh)|relevant_memories|hook_prompt|task-notification|system-reminder)>").unwrap());
     re.replace_all(text, "").trim().to_string()
 }
+// Match whole directives or terminal envelopes only. Keep quoted examples intact.
+fn assistant_text(mut text: &str) -> &str {
+    static HEARTBEAT: OnceLock<Regex> = OnceLock::new();
+    if let Some(title) = text
+        .strip_prefix("::browser-complete{title=")
+        .and_then(|v| v.strip_suffix('}'))
+        && !title.contains('\n')
+        && serde_json::from_str::<String>(title).is_ok()
+    {
+        return "";
+    }
+    if text.ends_with("</oai-mem-citation>")
+        && let Some((body, tail)) = text.rsplit_once("<oai-mem-citation>")
+        && (body.is_empty() || body.ends_with('\n'))
+        && tail.trim_start().starts_with("<citation_entries>")
+        && tail.contains("</citation_entries>")
+    {
+        text = body.trim_end();
+    }
+    if text.ends_with("</heartbeat>")
+        && let Some((body, tail)) = text.rsplit_once("<heartbeat>")
+        && (body.is_empty() || body.ends_with('\n'))
+    {
+        let re=HEARTBEAT.get_or_init(||Regex::new(r"(?s)^\s*<automation_id>[^<]+</automation_id>\s*<decision>(NOTIFY|DONT_NOTIFY)</decision>\s*<message>(.*?)</message>\s*</heartbeat>$").unwrap());
+        if let Some(c) = re.captures(tail) {
+            let body = body.trim_end();
+            if &c[1] == "DONT_NOTIFY" || !body.is_empty() {
+                return body;
+            }
+            return c.get(2).unwrap().as_str().trim();
+        }
+    }
+    text
+}
+
+fn question_reply(text: &str) -> Option<String> {
+    let raw = text
+        .strip_prefix("<send_user_message_question_reply>")?
+        .strip_suffix("</send_user_message_question_reply>")?;
+    let items: Vec<Value> = serde_json::from_str(raw).ok()?;
+    let mut lines = Vec::new();
+    for item in items {
+        if item.as_object()?.len() != 3 || !item["questionItemId"].is_string() {
+            return None;
+        }
+        lines.push(format!(
+            "Вопрос: {}\nОтвет: {}",
+            item["question"].as_str()?,
+            item["answer"].as_str()?
+        ));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn allowed_phase(p: &Value) -> bool {
+    matches!(
+        p.get("phase").and_then(Value::as_str),
+        None | Some("commentary" | "final_answer")
+    ) && matches!(
+        p.get("channel").and_then(Value::as_str),
+        None | Some("commentary" | "final" | "final_answer")
+    )
+}
+
 fn message(v: &Value, modern: bool) -> Option<Value> {
     let p = &v["payload"];
     let (role, blocks) = match (v["type"].as_str()?, p["type"].as_str()?) {
         ("event_msg", "item_completed") if modern && p["item"]["type"] == "UserMessage" => {
             ("user", &p["item"]["content"])
         }
-        ("response_item", "message")
-            if p["role"] == "assistant"
-                && matches!(
-                    p.get("phase").and_then(Value::as_str),
-                    None | Some("commentary" | "final_answer")
-                )
-                && matches!(
-                    p.get("channel").and_then(Value::as_str),
-                    None | Some("commentary" | "final" | "final_answer")
-                ) =>
-        {
+        ("response_item", "message") if p["role"] == "assistant" && allowed_phase(p) => {
             ("assistant", &p["content"])
         }
         ("response_item", "message") if !modern && p["role"] == "user" => ("user", &p["content"]),
@@ -60,6 +114,11 @@ fn message(v: &Value, modern: bool) -> Option<Value> {
         .collect::<Vec<_>>()
         .join("\n");
     let text = clean(&s);
+    let text = if role == "assistant" {
+        assistant_text(&text).to_owned()
+    } else {
+        question_reply(&text).unwrap_or(text)
+    };
     if text.is_empty() {
         return None;
     }
@@ -165,7 +224,9 @@ pub fn scan(path: &Path, start: u64, guard: &str, since: &str) -> Result<Option<
                         | "world_state"
                         | "inter_agent_communication_metadata"
                 )
-            ) || (v["payload"]["role"] == "assistant" && v["payload"]["type"] == "message")
+            ) || (v["payload"]["role"] == "assistant"
+                && v["payload"]["type"] == "message"
+                && !allowed_phase(&v["payload"]))
             {
                 unknown += 1
             }
@@ -189,6 +250,47 @@ pub fn scan(path: &Path, start: u64, guard: &str, since: &str) -> Result<Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn keep_dialogue_and_quoted_examples() {
+        let marker = r#"::browser-complete{title="Checked tabs"}"#;
+        assert_eq!(assistant_text(marker), "");
+        let example = format!("Example\n~~~\n{marker}\n~~~");
+        assert_eq!(assistant_text(&example), example);
+        let v = json!({"type":"event_msg","timestamp":"t","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":marker}]}}});
+        assert_eq!(message(&v, true).unwrap()["content"], marker);
+        let citation =
+            "<oai-mem-citation><citation_entries>internal</citation_entries></oai-mem-citation>";
+        assert_eq!(assistant_text(&format!("Done\n{citation}")), "Done");
+        let quoted = format!("~~~\n{citation}\n~~~");
+        assert_eq!(assistant_text(&quoted), quoted);
+    }
+
+    #[test]
+    fn automation_text() {
+        let notify = "<heartbeat>\n<automation_id>id</automation_id>\n<decision>NOTIFY</decision>\n<message>Visible\nresult</message>\n</heartbeat>";
+        let hidden = notify.replace("NOTIFY", "DONT_NOTIFY");
+        assert_eq!(assistant_text(notify), "Visible\nresult");
+        assert_eq!(assistant_text(&hidden), "");
+        for tail in [notify, &hidden] {
+            assert_eq!(
+                assistant_text(&format!("Full answer\n\n{tail}")),
+                "Full answer"
+            );
+        }
+        let example = format!("~~~\n{notify}\n~~~");
+        assert_eq!(assistant_text(&example), example);
+    }
+
+    #[test]
+    fn keep_question_and_answer() {
+        let q = r#"<send_user_message_question_reply>[{"questionItemId":"id","question":"A?","answer":"B"},{"questionItemId":"id2","question":"C?","answer":"D"}]</send_user_message_question_reply>"#;
+        assert_eq!(
+            question_reply(q).unwrap(),
+            "Вопрос: A?\nОтвет: B\nВопрос: C?\nОтвет: D"
+        );
+        assert!(question_reply(&q.replace("answer", "unknown")).is_none());
+    }
+
     #[test]
     fn allowlist() {
         for ty in [
