@@ -72,11 +72,16 @@ pub fn hook(c: &Value, mode: &str) -> Result<()> {
     child.stdin.take().unwrap().write_all(input.as_bytes())?;
     let out = child.wait_with_output()?;
     ensure!(out.status.success(), "recall hook failed");
-    if out.stdout.iter().all(u8::is_ascii_whitespace) {
+    let empty = out.stdout.iter().all(u8::is_ascii_whitespace);
+    if empty && mode != "start" {
         mark(mode, &input, "empty");
         return Ok(());
     }
-    let mut v: Value = serde_json::from_slice(&out.stdout)?;
+    let mut v: Value = if empty {
+        json!({})
+    } else {
+        serde_json::from_slice(&out.stdout)?
+    };
     let had_notice = v.get("systemMessage").is_some();
     quiet(&mut v);
     mark(
@@ -91,18 +96,14 @@ pub fn hook(c: &Value, mode: &str) -> Result<()> {
     if mode == "start"
         && v.get("systemMessage").is_none()
         && let Ok(db) = store::open(c)
-        && db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions WHERE err!='')",
-                [],
-                |r| r.get::<_, bool>(0),
-            )
-            .unwrap_or(false)
+        && health::attention(&db).unwrap_or(false)
     {
         v["systemMessage"] =
-            json!("Hindsight delivery needs attention. Check codex-hindsight-bridge status.");
+            json!("Hindsight bridge needs attention. Check codex-hindsight-bridge status.");
     }
-    println!("{v}");
+    if !empty || v.get("systemMessage").is_some() {
+        println!("{v}");
+    }
     Ok(())
 }
 fn consider(db: &Connection, c: &Value, path: &Path) -> Result<()> {
@@ -191,6 +192,9 @@ pub fn daemon(c: &Value) -> Result<()> {
     loop {
         if last.is_none_or(|t: Instant| t.elapsed().as_secs() >= 120) {
             walk(&db, c, dir)?;
+            if health::periodic(&db, c).is_err() {
+                eprintln!("health check failed");
+            }
             last = Some(Instant::now());
         }
         for p in rx.try_iter() {
@@ -215,14 +219,8 @@ pub fn daemon(c: &Value) -> Result<()> {
             db.execute("DELETE FROM events WHERE path=?", [p])?;
         }
         api::tick(&db, c)?;
-        if last_warning.elapsed().as_secs() > 600
-            && db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions WHERE err!='')",
-                [],
-                |r| r.get::<_, bool>(0),
-            )?
-        {
-            eprintln!("delivery paused or retrying, see status");
+        if last_warning.elapsed().as_secs() > 600 && health::attention(&db)? {
+            eprintln!("bridge needs attention, see status");
             last_warning = Instant::now();
         }
         let _ = sock.recv(&mut [0; 32]);

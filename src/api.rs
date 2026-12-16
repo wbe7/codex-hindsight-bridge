@@ -71,7 +71,7 @@ fn request(c: &Value, path: &str, body: Option<Value>) -> Result<Value> {
         .limit(128 * 1024 * 1024)
         .read_json()?)
 }
-fn doc(c: &Value, id: &str) -> Result<Value> {
+pub fn doc(c: &Value, id: &str) -> Result<Value> {
     Uuid::parse_str(id)?;
     request(c, &format!("documents/conversation:{id}"), None)
 }
@@ -217,9 +217,25 @@ pub fn tick(db: &Connection, c: &Value) -> Result<()> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (n, id, op, body, state, end, meta, tries) in rows {
+        db.execute("INSERT OR IGNORE INTO timing(op) VALUES(?)", [&op])?;
+        db.execute(
+            "UPDATE timing SET started=coalesce(started,unixepoch()),mergeable=0 WHERE op=?",
+            [&op],
+        )?;
+        let stale: bool = db.query_row(
+            "SELECT unixepoch()-started>=1800 FROM timing WHERE op=?",
+            [&op],
+            |r| r.get(0),
+        )?;
         let mut saved: Value = serde_json::from_str(&meta)?;
         let result = advance(c, &id, &op, &body, &state, &mut saved);
         let tx = db.unchecked_transaction()?;
+        health::issue(
+            &tx,
+            "stalled",
+            &id,
+            stale && !matches!(result, Ok("done" | "reconciled")),
+        )?;
         match result {
             Ok(outcome @ ("done" | "reconciled")) => {
                 tx.execute(
@@ -230,6 +246,7 @@ pub fn tick(db: &Connection, c: &Value) -> Result<()> {
                     "DELETE FROM receipts WHERE confirmed_at < unixepoch()-2592000",
                     [],
                 )?;
+                health::confirmed(&tx, &id, &op, &body)?;
                 saved["_checked"] = json!(true);
                 tx.execute(
                     "UPDATE sessions SET meta=? WHERE id=?",
@@ -247,8 +264,8 @@ pub fn tick(db: &Connection, c: &Value) -> Result<()> {
                     params![saved.to_string(), id],
                 )?;
                 tx.execute(
-                    "UPDATE jobs SET state=?,tries=0,next=unixepoch()+5 WHERE n=?",
-                    params![next, n],
+                    "UPDATE jobs SET state=?,tries=0,next=unixepoch()+? WHERE n=?",
+                    params![next, if stale { 60 } else { 5 }, n],
                 )?;
                 tx.execute(
                     "UPDATE sessions SET err=? WHERE id=?",

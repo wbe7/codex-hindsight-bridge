@@ -191,6 +191,46 @@ with (
     status = "not_found"
     tick()
     assert db.execute("select count(*) from jobs").fetchone()[0] == 0
+    # Verify against the original payloads, excluding the two rejected attempts.
+    clean = "\n".join(p["items"][0]["content"] for p in posts[2:])
+    before = len(posts)
+    doc = clean
+    assert b" ok" in run("audit", sid).stdout
+    doc = clean + "\n" + clean.splitlines()[0]
+    assert b"duplicate" in run("audit", sid, check=False).stdout
+    doc = "\n".join(clean.splitlines()[1:])
+    assert b"missing" in run("audit", sid, check=False).stdout
+    assert b"issue=integrity" in run("stats").stdout
+    doc = "\n".join(reversed(clean.splitlines()))
+    assert b"order-or-extra" in run("audit", sid, check=False).stdout
+    doc = clean
+    run("audit", sid)
+    assert b"issue=integrity" not in run("status").stdout
+    assert len(posts) == before
+
+    # A slow prior job must never be resubmitted or bypassed.
+    status = "pending"
+    answer("slow")
+    tick()
+    db.execute("update timing set started=unixepoch()-1801")
+    for i in range(6):
+        assistant(f"progress {i}")
+        tick()
+    assert b"issue=stalled" in run("status").stdout
+    answer("final")
+    tick()
+    assert len(posts) == before + 1
+    status = "completed"
+    for _ in range(6):
+        tick()
+    assert b"issue=stalled" not in run("status").stdout
+    assert b"merged=5" in run("stats").stdout
+    assert len(posts) == before + 3
+    lines = posts[-2]["items"][0]["content"].splitlines()
+    assert [json.loads(x)["content"] for x in lines] == [f"progress {i}" for i in range(6)]
+    assert json.loads(posts[-1]["items"][0]["content"])["content"] == "answer final"
+    assert db.execute("select pos,confirmed from sessions").fetchone() == (path.stat().st_size,)*2
+    print("PASS: integrity, 30 min stall, no replay, 6 progress updates in 1 append")
     answer(11)
     tick()
     status = "failed"
@@ -203,6 +243,7 @@ with (
     ]
     path.write_text("{}\n")
     assert run("tick", path, check=False).returncode != 0
+    assert b"issue=transcript" in run("status").stdout
     print(
         "PASS: retries, ordered deltas, restart, 10 turns, partial line, reconciliation, failure isolation, truncation"
     )

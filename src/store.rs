@@ -15,6 +15,7 @@ pub fn open(c: &Value) -> Result<Connection> {
  CREATE TABLE IF NOT EXISTS events(path TEXT PRIMARY KEY);
  CREATE TABLE IF NOT EXISTS receipts(op TEXT PRIMARY KEY,id TEXT,status TEXT,confirmed_at INTEGER);
  CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,size INTEGER);")?;
+    health::init(&db)?;
     let binding = format!(
         "{}|{}|{}|v1",
         setting(c, "url")?,
@@ -35,6 +36,18 @@ pub fn open(c: &Value) -> Result<Connection> {
     Ok(db)
 }
 pub fn ingest(db: &Connection, c: &Value, path: &Path) -> Result<()> {
+    let result = read_delta(db, c, path);
+    let key = blake3::hash(path.as_os_str().as_encoded_bytes()).to_hex();
+    let subject = path
+        .file_stem()
+        .and_then(|x| x.to_str())
+        .and_then(|x| x.get(x.len().checked_sub(36)?..))
+        .filter(|s| Uuid::parse_str(s).is_ok())
+        .unwrap_or(&key[..16]);
+    health::issue(db, "transcript", subject, result.is_err())?;
+    result
+}
+fn read_delta(db: &Connection, c: &Value, path: &Path) -> Result<()> {
     let path = path.canonicalize()?;
     ensure!(
         path.starts_with(fs::canonicalize(setting(c, "sessions")?)?)
@@ -64,9 +77,15 @@ pub fn ingest(db: &Connection, c: &Value, path: &Path) -> Result<()> {
         params![s.id, file, s.meta.to_string()],
     )?;
     ensure!(tx.execute("UPDATE sessions SET pos=?,guard=?,excluded=excluded+?,unknown=unknown+? WHERE id=? AND path=? AND pos=?",params![s.end,s.anchor,s.skipped,s.unknown,s.id,file,pos])?==1,"concurrent update or moved session");
+    if s.skipped > 0 {
+        tx.execute("INSERT INTO metrics(skipped) VALUES(?)", [s.skipped])?;
+    }
     if s.unknown > 0 {
+        health::issue(&tx, "schema", &s.id, true)?;
         eprintln!("unrecognized events: {}", s.unknown);
     }
+    // Coalesce only new standalone commentary behind an earlier job.
+    let progress = !s.lines.is_empty() && s.only_progress;
     let mut chunk = String::new();
     let mut count = 0;
     let mut seq = 0;
@@ -74,9 +93,16 @@ pub fn ingest(db: &Connection, c: &Value, path: &Path) -> Result<()> {
         let key = format!("{}:{}:{pos}:{seq}:{chunk}", setting(c, "bank")?, s.id);
         let op = Uuid::new_v5(&Uuid::NAMESPACE_URL, key.as_bytes()).to_string();
         seq += 1;
+        if progress && last && seq == 1 && merge_progress(&tx, &s.id, chunk, s.end, &op)? {
+            return Ok(());
+        }
         tx.execute(
             "INSERT INTO jobs(id,op,body,endpos) VALUES(?,?,?,?)",
             params![s.id, op, chunk, if last { s.end } else { 0 }],
+        )?;
+        tx.execute(
+            "INSERT INTO timing(op,mergeable) VALUES(?,?)",
+            params![op, progress && last && seq == 1],
         )?;
         Ok(())
     };
@@ -108,7 +134,25 @@ pub fn ingest(db: &Connection, c: &Value, path: &Path) -> Result<()> {
     tx.commit()?;
     Ok(())
 }
+fn merge_progress(db: &Connection, id: &str, chunk: &str, end: u64, op: &str) -> Result<bool> {
+    let row:Option<(i64,String,String)>=db.query_row("SELECT n,j.op,body FROM jobs j JOIN timing t ON t.op=j.op WHERE j.id=?1 AND n=(SELECT max(n) FROM jobs WHERE id=?1) AND n>(SELECT min(n) FROM jobs WHERE id=?1) AND state='ready' AND tries=0 AND mergeable=1 AND started IS NULL AND queued>=unixepoch()-300",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+    let Some((n, prev, body)) = row else {
+        return Ok(false);
+    };
+    if body.len() + 1 + chunk.len() > 65536 || body.lines().count() + chunk.lines().count() > 100 {
+        return Ok(false);
+    }
+    let merged = Uuid::new_v5(&Uuid::NAMESPACE_URL, format!("{prev}:{op}").as_bytes()).to_string();
+    db.execute(
+        "UPDATE jobs SET op=?,body=?,endpos=? WHERE n=?",
+        params![merged, format!("{body}\n{chunk}"), end, n],
+    )?;
+    db.execute("UPDATE timing SET op=? WHERE op=?", [merged, prev])?;
+    db.execute("INSERT INTO metrics(merged) VALUES(1)", [])?;
+    Ok(true)
+}
 pub fn report(db: &Connection, c: &Value) -> Result<()> {
+    health::report(db)?;
     println!(
         "bank={} daemon={}",
         setting(c, "bank")?,

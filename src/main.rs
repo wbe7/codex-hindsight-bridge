@@ -10,6 +10,7 @@ use std::{
 };
 use uuid::Uuid;
 mod api;
+mod health;
 mod hooks;
 mod store;
 mod transcript;
@@ -35,6 +36,7 @@ fn main() -> Result<()> {
     }
     let args: Vec<_> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("--version") => println!("{}", env!("CARGO_PKG_VERSION")),
         Some("inspect") => {
             let mut offset = 0;
             let mut anchor = String::new();
@@ -71,6 +73,14 @@ fn main() -> Result<()> {
         Some("keychain") => api::keychain(&config()?)?,
         Some("check-api") => api::doctor(&config()?)?,
         Some("verify") => api::verify(&config()?, &args[1])?,
+        Some("audit") => {
+            let c = config()?;
+            health::audit(
+                &store::open(&c)?,
+                &c,
+                args.get(1).context("expected session UUID")?,
+            )?;
+        }
         Some("tick") => {
             ensure!(
                 setting(&config()?, "url")?.starts_with("http://127.0.0.1:"),
@@ -89,7 +99,7 @@ fn main() -> Result<()> {
             }
         }
         _ => bail!(
-            "expected daemon | hook start/prompt/stop | status | stats | queue | doctor | inspect FILE | verify ID"
+            "expected daemon | hook start/prompt/stop | status | stats | queue | doctor | inspect FILE | verify ID | audit ID"
         ),
     }
     Ok(())

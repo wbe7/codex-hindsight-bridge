@@ -29,6 +29,7 @@ cargo build --release --locked
 python3 install.py
 python3 install.py --confirm --cli /absolute/path/to/codex --token /path/to/protected-token
 ~/.local/bin/codex-hindsight-bridge doctor
+codex-hindsight-bridge audit SESSION_UUID
 ```
 
 The first installer invocation previews the three commands and exits without installing. The token file must be readable only by its owner. The optional --binary argument selects an existing build. The installer must run as the intended logged-in user. It snapshots settings, installs the binary, copies the credential to the login Keychain, disables the official Codex session writer, changes only the three recognized hook commands, registers their exact hashes from Codex hooks/list in the existing enabled entries, and starts a per-user LaunchAgent. Review those actions before using --confirm. The official package files are untouched. An existing launcher can still depend on its own credential file.
@@ -43,17 +44,26 @@ By default only events timestamped at or after cutover are eligible. The optiona
 4. The worker polls operation IDs. Network errors use bounded backoff. Failed, partial and ambiguous operations can block their own session. An expired operation can be reconciled against the exact stored rows. Successful delivery removes queued text and retains a technical receipt for 30 days. The service relies on server idempotency and completion reports. Verify important documents independently.
 5. A binding protects the database from accidental bank, endpoint or cutoff changes. After initialization a missing database stops the worker. Never delete state to resolve a delivery error.
 
+## Reliability in 0.1.2
+
+* A session waiting 30 minutes from its first attempt is flagged as stalled. A pending server operation is polled once a minute after this point. The worker leaves its UUID and cursor intact. Other sessions can progress. If the server never resolves the operation, inspect it manually. Pre-upgrade jobs start their timer on first observation.
+* New commentary-only batches waiting behind another job may merge for five minutes, within the usual size and row limits. This adds no timer to the first submission. Once the first attempt starts, the payload is frozen. Upgraded jobs, user turns and final answers are excluded from this merge.
+* The worker keeps canonical BLAKE3 digests of up to 100 recently confirmed rows per session starting with this version. A changed session becomes eligible for a GET five minutes after confirmation, at most hourly after success. One due document is checked per two-minute scan. Each GET fetches the document (128 MiB response limit). A missing row, duplicate, changed order or intervening extra row fails verification. Failures retry after ten minutes with exponential backoff up to a day. Two failures raise an issue. A successful check clears it. Checks do not run inference or repair history. They cannot detect omissions before enqueue, changes outside the sample, or extra rows beyond the sample boundaries.
+* The daemon checks hook commands, connector scripts, bank routing and the official session writer setting during scans. Changes in transcript structure are checked when reading new events. This cannot prove that a running Desktop process loaded or trusted the commands. Inspect local markers and Codex hook settings if in doubt.
+* Status includes rolling 24-hour acknowledged rows, JSONL bytes, filtered events, saved requests and queue-to-acknowledgement delay in seconds. Measurements start on upgrade. Persistent errors may also produce a SessionStart warning. A schema issue records an unexpected event for review. No payload is included in diagnostics.
+
 ## Operating the bridge
 
 ```sh
 codex-hindsight-bridge status
 codex-hindsight-bridge doctor
+codex-hindsight-bridge audit SESSION_UUID
 codex-hindsight-bridge inspect /path/to/rollout.jsonl
 codex-hindsight-bridge verify SESSION_UUID
 launchctl print gui/$(id -u)/io.github.wbe7.codex-hindsight-bridge
 ```
 
-Status, stats and queue show the same per-session summary. Inspect is local only. Verify performs a GET and prints roles and a canonical BLAKE3 digest. Compare digests for clean new sessions after all jobs settle. Old documents intentionally differ. A queued pending operation is not proof of completed extraction.
+Status, stats and queue show the same per-session summary. Inspect is local only. Audit immediately checks the current digest sample using GET and records the outcome locally. Verify performs a GET and prints roles and a canonical BLAKE3 digest. Compare digests for clean new sessions after all jobs settle. Old documents intentionally differ. A queued pending operation is not proof of completed extraction.
 
 State, backups and config.json live in ~/Library/Application Support/codex-hindsight-bridge. Error logs are in ~/Library/Logs/codex-hindsight-bridge. Protect both directories. SQLite temporarily contains plaintext conversation text. Backups may include credentials from the original settings. Keep FileVault enabled and never publish these files. launchd starts the agent at login and restarts it on exit. No listening TCP port is needed in production.
 
@@ -73,6 +83,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --release --locked
 python3 tests/acceptance.py
+python3 tests/health.py
 ```
 
 The black-box test uses synthetic data, a temporary state directory and loopback HTTP. It exercises ten appends, 429/500 responses, retries, process restarts, partial lines, missing operation status, failed jobs and truncation. Linux CI covers portable components only. Installation and Keychain integration target macOS.

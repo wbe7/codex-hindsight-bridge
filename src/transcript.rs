@@ -129,6 +129,7 @@ pub struct Scan {
     pub meta: Value,
     pub end: u64,
     pub anchor: String,
+    pub only_progress: bool,
     pub lines: Vec<Value>,
     pub skipped: u64,
     pub unknown: u64,
@@ -158,8 +159,11 @@ pub fn scan(path: &Path, start: u64, guard: &str, since: &str) -> Result<Option<
     }
     let m: Value = serde_json::from_str(&line)?;
     let p = &m["payload"];
-    if m["type"] != "session_meta"
-        || !matches!(p["source"].as_str(), Some("vscode" | "cli" | "exec"))
+    ensure!(
+        m["type"] == "session_meta" && p.get("source").is_some(),
+        "invalid session header"
+    );
+    if !matches!(p["source"].as_str(), Some("vscode" | "cli" | "exec"))
         || p["thread_source"] == "agent_created_thread"
         || p.get("forked_from_id").is_some_and(|v| !v.is_null())
     {
@@ -196,6 +200,7 @@ pub fn scan(path: &Path, start: u64, guard: &str, since: &str) -> Result<Option<
     };
     let mut end = if start == 0 { line.len() as u64 } else { start };
     reader.seek(SeekFrom::Start(end))?;
+    let mut only_progress = true;
     let (mut lines, mut skipped, mut unknown) = (Vec::new(), 0, 0);
     loop {
         line.clear();
@@ -205,10 +210,39 @@ pub fn scan(path: &Path, start: u64, guard: &str, since: &str) -> Result<Option<
         }
         end += n as u64;
         let v: Value = serde_json::from_str(&line)?;
-        if v["timestamp"].as_str().unwrap_or("") < since {
+        if v["timestamp"].as_str().is_some_and(|t| t < since) {
             continue;
         }
+        let p = &v["payload"];
+        let blocks = if v["type"] == "response_item"
+            && p["type"] == "message"
+            && (p["role"] == "assistant" || (!modern && p["role"] == "user"))
+        {
+            Some(&p["content"])
+        } else if p["type"] == "item_completed" && p["item"]["type"] == "UserMessage" {
+            Some(&p["item"]["content"])
+        } else {
+            None
+        };
+        if let Some(blocks) = blocks {
+            ensure!(
+                v["timestamp"].as_str().is_some_and(|t| !t.is_empty()),
+                "message timestamp missing"
+            );
+            let parts = blocks.as_array().context("unrecognized message content")?;
+            for part in parts {
+                if matches!(
+                    part["type"].as_str(),
+                    Some("text" | "input_text" | "output_text")
+                ) {
+                    ensure!(part["text"].is_string(), "invalid text");
+                } else if part.get("text").is_some() {
+                    bail!("unknown text block");
+                }
+            }
+        }
         if let Some(row) = message(&v, modern) {
+            only_progress &= row["role"] == "assistant" && v["payload"]["phase"] == "commentary";
             lines.push(row);
         } else {
             skipped += 1;
@@ -241,6 +275,7 @@ pub fn scan(path: &Path, start: u64, guard: &str, since: &str) -> Result<Option<
         end,
         anchor: anchor(reader.get_mut(), end)?,
         lines,
+        only_progress,
         skipped,
         unknown,
         bytes: end - start,
