@@ -1,7 +1,10 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 #[cfg(target_os = "macos")]
-const SERVICE: &str = "io.github.wbe7.codex-hindsight-bridge";
+const SERVICE: &str = concat!(
+    "io.github.wbe7.codex-hindsight-bridge.",
+    env!("CARGO_PKG_VERSION")
+);
 fn file_token(c: &Value) -> Result<String> {
     let p = setting(c, "token_file")?;
     ensure!(
@@ -22,6 +25,10 @@ pub fn keychain(c: &Value) -> Result<()> {
 pub fn token(c: &Value) -> Result<String> {
     #[cfg(target_os = "macos")]
     if c["keychain"] == true {
+        // Never stall the intake loop on a login dialog. A locked or denied
+        // credential returns an error and the durable job stays queued.
+        let _guard =
+            security_framework::os::macos::keychain::SecKeychain::disable_user_interaction()?;
         return Ok(String::from_utf8(
             security_framework::passwords::get_generic_password(SERVICE, setting(c, "url")?)?,
         )?);
