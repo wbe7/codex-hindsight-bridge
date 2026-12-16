@@ -91,6 +91,7 @@ fn main() -> Result<()> {
             store::ingest(&db, &c, Path::new(&args[1]))?;
             api::tick(&db, &c)?;
         }
+        Some("history") => health::history(&store::open(&config()?)?, -1)?,
         Some("status" | "stats" | "queue" | "doctor") => {
             let c = config()?;
             store::report(&store::open(&c)?, &c)?;
@@ -99,7 +100,7 @@ fn main() -> Result<()> {
             }
         }
         _ => bail!(
-            "expected daemon | hook start/prompt/stop | status | stats | queue | doctor | inspect FILE | verify ID | audit ID"
+            "expected daemon | hook start/prompt/stop | status | stats | history | queue | doctor | inspect FILE | verify ID | audit ID"
         ),
     }
     Ok(())

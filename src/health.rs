@@ -11,18 +11,16 @@ pub fn init(db: &Connection) -> Result<()> {
  CREATE TABLE IF NOT EXISTS audits(id TEXT PRIMARY KEY,due INTEGER,checked INTEGER,failures INTEGER DEFAULT 0,result TEXT DEFAULT 'waiting');
  CREATE TABLE IF NOT EXISTS issues(kind TEXT,subject TEXT,since INTEGER DEFAULT(unixepoch()),PRIMARY KEY(kind,subject));
  ")?;
+    db.execute_batch(include_str!("incidents.sql"))?;
     Ok(())
 }
 
 pub fn issue(db: &Connection, kind: &str, subject: &str, bad: bool) -> Result<()> {
     if bad {
-        if db.execute(
-            "INSERT OR IGNORE INTO issues(kind,subject) VALUES(?,?)",
+        db.execute(
+            "INSERT INTO issues(kind,subject) VALUES(?,?) ON CONFLICT(kind,subject) DO UPDATE SET since=issues.since",
             [kind, subject],
-        )? > 0
-        {
-            eprintln!("attention: {kind} {subject}");
-        }
+        )?;
     } else {
         db.execute(
             "DELETE FROM issues WHERE kind=? AND subject=?",
@@ -32,14 +30,53 @@ pub fn issue(db: &Connection, kind: &str, subject: &str, bad: bool) -> Result<()
     Ok(())
 }
 pub fn attention(db: &Connection) -> rusqlite::Result<bool> {
-    db.query_row("SELECT EXISTS(SELECT 1 FROM issues) OR EXISTS(SELECT 1 FROM sessions WHERE err!='' AND (err!='delivery' OR EXISTS(SELECT 1 FROM jobs WHERE jobs.id=sessions.id AND tries>=5)))",[],|r|r.get(0))
+    db.query_row("SELECT EXISTS(SELECT 1 FROM actionable)", [], |r| r.get(0))
 }
+
+// Claim all currently actionable incidents in one SQLite statement, including
+// across concurrent SessionStart processes. Reading status never consumes a notice.
+pub fn claim_notice(db: &Connection) -> rusqlite::Result<bool> {
+    Ok(db.execute(
+        "UPDATE incidents SET notified=unixepoch(),notified_detail=detail WHERE notified IS NULL AND covered=0 AND seq IN (SELECT seq FROM actionable)",
+        [],
+    )? > 0)
+}
+
+pub fn history(db: &Connection, limit: i64) -> Result<()> {
+    let mut q = db.prepare(
+        "SELECT kind,subject,detail,datetime(started,'unixepoch'),datetime(last_seen,'unixepoch'),
+         coalesce(datetime(notified,'unixepoch'),'-'),coalesce(datetime(resolved,'unixepoch'),'-'),observations,
+         coalesce(notified_detail,'-'),covered
+         FROM incidents ORDER BY max(last_seen,coalesce(resolved,0),coalesce(notified,0)) DESC,
+         closed_seq DESC,seq DESC LIMIT ?",
+    )?;
+    let mut rows = q.query([limit])?;
+    while let Some(r) = rows.next()? {
+        let field = |i: usize| r.get::<_, String>(i);
+        println!(
+            "incident={} subject={} detail={} started_utc={} last_utc={} notified_utc={} resolved_utc={} observations={} notified_detail={} covered={}",
+            field(0)?,
+            field(1)?,
+            field(2)?,
+            field(3)?,
+            field(4)?,
+            field(5)?,
+            field(6)?,
+            r.get::<_, i64>(7)?,
+            field(8)?,
+            r.get::<_, i64>(9)?
+        );
+    }
+    Ok(())
+}
+
 pub fn report(db: &Connection) -> Result<()> {
     println!(
         "version={} attention={}",
         env!("CARGO_PKG_VERSION"),
         attention(db)?
     );
+    history(db, 5)?;
     let mut q = db.prepare("SELECT kind,subject,unixepoch()-since FROM issues")?;
     let mut rows = q.query([])?;
     while let Some(r) = rows.next()? {
@@ -154,6 +191,9 @@ pub fn audit(db: &Connection, c: &Value, id: &str) -> Result<()> {
         |r| r.get(0),
     )?;
     issue(&tx, "integrity", id, failures >= 2)?;
+    if failures >= 2 {
+        tx.execute("UPDATE incidents SET detail=? WHERE kind='integrity' AND subject=? AND resolved IS NULL", params![result, id])?;
+    }
     tx.commit()?;
     ensure!(result == "ok", "audit incomplete or mismatch");
     Ok(())

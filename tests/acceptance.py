@@ -125,9 +125,12 @@ with (
     answer(0)
     fail = 429
     tick()
+    assert b"detail=http-429" in run("history").stdout
     fail = 500
     tick()
+    assert b"attention=false" in run("status").stdout
     tick()
+    assert db.execute("select detail,observations,resolved is not null,notified from incidents where kind='delivery'").fetchone() == ("http-500",2,1,None)
     assert (
         len(posts) == 3
         and posts[0] == posts[1] == posts[2]
@@ -303,6 +306,8 @@ with (
         ("blocked",),
         ("ready",),
     ]
+    assert b"attention=true" in run("status").stdout
+    assert b"incident=blocked" in run("history").stdout
     path.write_text("{}\n")
     assert run("tick", path, check=False).returncode != 0
     assert b"issue=transcript" in run("status").stdout

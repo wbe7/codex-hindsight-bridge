@@ -1,4 +1,5 @@
 """Check the actual daemon on a private, offline fixture."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -35,8 +36,16 @@ with tempfile.TemporaryDirectory() as tmp:
         return subprocess.run([binary, *args], env=env, capture_output=True,
                               input=json.dumps(data).encode() if data is not None else None)
 
-    assert run("status").returncode == 0
+    # Pre-0.1.4 issues survive upgrade. Status reads are not observations.
     db = sqlite3.connect(root / "state.db")
+    db.execute("create table issues(kind text,subject text,since integer default(unixepoch()),primary key(kind,subject))")
+    db.execute("insert into issues values('hook','prompt',unixepoch()-3600)")
+    db.commit()
+    for _ in range(2):
+        assert b"attention=false" in run("status").stdout
+    assert db.execute("select observations from incidents").fetchall() == [(1,)]
+    db.execute("delete from issues")
+    db.commit()
 
     def generation():
         return db.execute("select coalesce(max(generation),0) from scan_pass").fetchone()[0]
@@ -82,6 +91,39 @@ with tempfile.TemporaryDirectory() as tmp:
         assert json.loads(result.stdout) == dict(hookSpecificOutput=output["hookSpecificOutput"])
         assert b"issue=hook" not in run("status").stdout
         assert "DO_NOT_LOG" not in (root/f"last-{mode}.json").read_text()
+    def start(_=None):
+        result = run("hook", "start", data=data)
+        assert result.returncode == 0, result.stderr
+        value = json.loads(result.stdout)
+        assert value["hookSpecificOutput"]["additionalContext"] == "retained context"
+        return "bridge needs attention" in value.get("systemMessage", "")
+
+    # One failure, even if old, is not a sustained incident.
+    prompt = dist / "codex-hook.js"
+    prompt.write_text("raise SystemExit(2)")
+    assert run("hook", "prompt", data=data).returncode
+    db.execute("update incidents set started=unixepoch()-301 where resolved is null")
+    db.commit()
+    assert not start()
+    assert run("hook", "prompt", data=data).returncode
+    assert b"attention=true" in run("status").stdout
+    with ThreadPoolExecutor(4) as pool:
+        assert sum(pool.map(start, range(8))) == 1
+    assert not start()
+    prompt.write_text(f"print({json.dumps(output)!r})")
+    assert run("hook", "prompt", data=data).returncode == 0
+    assert b"attention=false" in run("status").stdout
+    assert db.execute("select count(*) from incidents where notified is not null and resolved is not null").fetchone() == (1,)
+    assert b"DO_NOT_LOG" not in run("history").stdout
+
+    # Terminal errors are immediate. A recovery re-arms the same cause.
+    for _ in range(2):
+        db.execute("insert into issues(kind,subject) values('integrity',?)", (sid,))
+        db.commit()
+        assert start() and not start()
+        db.execute("delete from issues where kind='integrity'")
+        db.commit()
+    print("PASS: persistent errors, concurrent hooks, re-arm and context preservation")
     db.execute("CREATE TRIGGER fail_health BEFORE DELETE ON issues WHEN OLD.kind='hook' BEGIN SELECT RAISE(ABORT,'synthetic'); END")
     for mode in ["start","prompt"]:
         db.execute("insert or ignore into issues(kind,subject) values('hook',?)",(mode,))
@@ -144,3 +186,54 @@ with tempfile.TemporaryDirectory() as tmp:
     del hooks["Stop"]
     check(True)
     print("PASS: hook disappearance, second writer and recovery")
+
+    # Exercise the journal bounds independently of active errors.
+    for i in range(505):
+        db.execute("insert into issues(kind,subject) values('hook','prompt')")
+        db.execute("delete from issues where kind='hook'")
+    db.commit()
+    assert db.execute("select count(*) from incidents where resolved is not null").fetchone() == (500,)
+    assert db.execute("select count(*) from incidents where resolved is null and kind='configuration'").fetchone() == (1,)
+    print("PASS: bounded history retains active issues")
+
+    db.execute("delete from issues where kind='configuration'")
+    db.commit()
+    assert db.execute("select kind from incidents order by closed_seq desc limit 1").fetchone() == ("configuration",)
+    assert db.execute("select count(*) from incidents where resolved is not null").fetchone() == (500,)
+
+    db.execute("insert or ignore into sessions(id,err) values(?, '')", (sid,))
+    db.execute("update sessions set err='delivery'")
+    db.execute("update incidents set started=unixepoch()-301,detail='http-429' where resolved is null")
+    for _ in range(3):
+        db.execute("update sessions set err='delivery'")
+    db.commit()
+    assert not start()
+    db.execute("update sessions set err='delivery'")
+    db.commit()
+    assert start()
+    db.execute("update incidents set detail='http-500' where resolved is null")
+    db.execute("insert into issues(kind,subject) values('stalled',?)", (sid,))
+    db.commit()
+    assert not start()
+    db.execute("update sessions set err=''")
+    db.commit()
+    assert not start()
+    history = run("history").stdout
+    assert b"notified_detail=http-429" in history and b"detail=http-500" in history
+    db.execute("delete from issues where kind='stalled'")
+    db.commit()
+    assert b"attention=false" in run("status").stdout
+    print("PASS: delivery threshold, warning snapshot, stall escalation, long incident recovery")
+
+    # A job first encounters an HTTP failure just before reaching the stall limit.
+    db.execute("update sessions set err='delivery'")
+    db.execute("insert into issues(kind,subject) values('stalled',?)", (sid,))
+    db.commit()
+    assert start()
+    db.execute("update incidents set started=unixepoch()-301 where resolved is null")
+    for _ in range(5):
+        db.execute("update sessions set err='delivery'")
+    db.commit()
+    assert not start()
+    assert db.execute("select covered from incidents where kind='delivery' and resolved is null").fetchone() == (1,)
+    print("PASS: early stall covers a later retry threshold")

@@ -58,10 +58,20 @@ Unknown message blocks, unsupported assistant phases and missing message timesta
 
 The worker keeps failed Stop paths for retry after 30 seconds. A missing path, a transcript read failure, an incomplete directory scan and watcher registration failures are reported separately. A failed hook reports its mode until that mode succeeds again. Check the affected file or connector before taking action. No automatic rewrite of the original rollout is performed.
 
+## Warning history in 0.1.4
+
+Run `codex-hindsight-bridge history` for all open incidents and the last 500 recoveries. Status shows the five most recent entries and current issues. Each local SQLite entry records UTC times, a category, an opaque subject (session UUID, hash or fixed component), observation count, the latest diagnostic code and the code at notification time. No prompts, credentials, URLs or raw exception text are recorded in this journal. A dash means no value. History begins at upgrade, including problems still open then.
+
+* A transient issue must recur at least five minutes after its first observation. Delivery errors also need at least five failed attempts. An idle clock or a status check cannot raise a warning.
+* Blocked, partial and overlapping writes qualify immediately. Integrity and stalled operations already have confirmation gates (two failed checks and 30 minutes respectively).
+* The next successful SessionStart without another warning claims all eligible incidents together across chats. Each episode is claimed once, including across restarts. A simultaneous delivery error and stall share a warning (`covered=1` on a suppressed sibling). Recovery allows a future episode to warn again. The notification time records the hook decision, not receipt by the UI.
+* `attention=true` means a qualifying problem is still active, even if already reported. Inspect open issues and session errors for shorter failures. Provider warnings remain visible.
+
 ## Operating the bridge
 
 ```sh
 codex-hindsight-bridge status
+codex-hindsight-bridge history
 codex-hindsight-bridge doctor
 codex-hindsight-bridge audit SESSION_UUID
 codex-hindsight-bridge inspect /path/to/rollout.jsonl

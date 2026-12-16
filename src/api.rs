@@ -35,6 +35,18 @@ pub fn token(c: &Value) -> Result<String> {
     }
     file_token(c)
 }
+fn failure_code(err: &anyhow::Error) -> String {
+    // Never persist arbitrary error text (URLs, credentials or response bodies).
+    if let Some(status) = err.downcast_ref::<ureq::http::StatusCode>() {
+        format!("http-{}", status.as_u16())
+    } else if err.downcast_ref::<ureq::Error>().is_some() {
+        "transport".into()
+    } else if err.downcast_ref::<serde_json::Error>().is_some() {
+        "json".into()
+    } else {
+        "request-or-validation".into()
+    }
+}
 fn request(c: &Value, path: &str, body: Option<Value>) -> Result<Value> {
     let base = setting(c, "url")?;
     let bank = setting(c, "bank")?;
@@ -64,7 +76,9 @@ fn request(c: &Value, path: &str, body: Option<Value>) -> Result<Value> {
     if res.status().as_u16() == 404 && path.starts_with("documents/") {
         return Ok(Value::Null);
     }
-    ensure!(res.status().is_success(), "HTTP {}", res.status());
+    if !res.status().is_success() {
+        return Err(anyhow::Error::msg(res.status()));
+    }
     Ok(res
         .body_mut()
         .with_config()
@@ -272,13 +286,15 @@ pub fn tick(db: &Connection, c: &Value) -> Result<()> {
                     params![if next == "pending" { "" } else { next }, id],
                 )?;
             }
-            Err(_) => {
+            Err(error) => {
                 tx.execute(
                     "UPDATE jobs SET tries=tries+1,next=unixepoch()+? WHERE n=?",
                     params![(2i64 << tries.min(8)).min(300), n],
                 )?;
-                tx.execute("UPDATE sessions SET err='delivery' WHERE id=?", [id])?;
-                eprintln!("delivery error, retry scheduled")
+                tx.execute("UPDATE sessions SET err='delivery' WHERE id=?", [&id])?;
+                let reason = failure_code(&error);
+                tx.execute("UPDATE incidents SET detail=? WHERE kind='delivery' AND subject=? AND resolved IS NULL", params![reason, id])?;
+                eprintln!("delivery error ({reason}), retry scheduled")
             }
         }
         tx.commit()?;

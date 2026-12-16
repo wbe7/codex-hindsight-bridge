@@ -139,7 +139,7 @@ fn run_hook(c: &Value, mode: &str) -> Result<()> {
     if mode == "start"
         && v.get("systemMessage").is_none()
         && let Ok(db) = store::open(c)
-        && health::attention(&db).unwrap_or(false)
+        && health::claim_notice(&db).unwrap_or(false)
     {
         v["systemMessage"] =
             json!("Hindsight bridge needs attention. Check codex-hindsight-bridge status.");
