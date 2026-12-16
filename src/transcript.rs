@@ -224,7 +224,25 @@ pub fn scan(path: &Path, start: u64, guard: &str, since: &str) -> Result<Option<
                 "unknown user message envelope"
             );
         }
-        if p["role"] == "assistant" || (!modern && p["role"] == "user") {
+        if (p["role"] == "assistant" || (!modern && p["role"] == "user"))
+            && (p["type"] == "message"
+                || p.get("phase").is_some()
+                || p.get("content").is_some_and(|blocks| {
+                    blocks
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|b| b.get("text").is_some()))
+                }))
+            && !matches!(
+                p["type"].as_str(),
+                Some(
+                    "function_call"
+                        | "function_call_output"
+                        | "custom_tool_call"
+                        | "custom_tool_call_output"
+                        | "reasoning"
+                )
+            )
+        {
             ensure!(
                 v["type"] == "response_item" && p["type"] == "message",
                 "unknown message envelope"

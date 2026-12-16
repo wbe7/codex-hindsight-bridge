@@ -262,7 +262,8 @@ with (
     recovered = posts[-1]["items"][0]["content"]
     assert [json.loads(row)["content"] for row in recovered.splitlines()]==["answer first","second"]
     before=len(posts)
-    add("unrelated_technical_event")
+    add("unrelated_technical_event", role="assistant", type="future_status")
+    add("response_item", role="assistant", type="function_call", content="DO_NOT_SEND")
     tick()
     assert b"issue=transcript" not in run("status").stdout
     assert b"issue=schema" not in run("status").stdout

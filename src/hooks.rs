@@ -223,9 +223,13 @@ fn drain(db: &Connection, c: &Value) -> Result<()> {
     for p in paths {
         let path = Path::new(&p);
         let key = blake3::hash(p.as_bytes()).to_hex();
-        let missing = matches!(fs::metadata(path),Err(e) if e.kind()==std::io::ErrorKind::NotFound);
-        let failed = missing || store::ingest(db, c, path).is_err();
+        let error = fs::metadata(path).err();
+        let missing = error
+            .as_ref()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        let failed = error.is_some() || store::ingest(db, c, path).is_err();
         let tx = db.unchecked_transaction()?;
+        health::issue(&tx, "metadata", &key[..16], error.is_some() && !missing)?;
         health::issue(&tx, "missing-path", &key[..16], missing)?;
         if failed {
             tx.execute(
@@ -252,25 +256,23 @@ pub fn daemon(c: &Value) -> Result<()> {
     sock.set_read_timeout(Some(Duration::from_secs(1)))?;
     let db = store::open(c)?;
     let dir = Path::new(setting(c, "sessions")?);
-    let (tx, rx) = std::sync::mpsc::channel();
-    let mut watcher = notify::recommended_watcher(move |r: notify::Result<notify::Event>| {
-        if let Ok(e) = r {
-            for path in e.paths {
-                let _ = tx.send(path);
-            }
-        }
-    })?;
-    let mut watching = false;
+    let (tx, rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
+    let mut watcher = None;
     let mut due = std::collections::HashMap::new();
     let mut last = None;
     let mut last_warning = Instant::now() - Duration::from_secs(3600);
     loop {
         let mut scanned = false;
         if last.is_none_or(|t: Instant| t.elapsed().as_secs() >= 120) {
-            if !watching {
-                watching = watcher.watch(dir, RecursiveMode::Recursive).is_ok();
+            if watcher.is_none() {
+                watcher = notify::recommended_watcher(tx.clone())
+                    .and_then(|mut w| {
+                        w.watch(dir, RecursiveMode::Recursive)?;
+                        Ok(w)
+                    })
+                    .ok();
             }
-            health::issue(&db, "filesystem", "watch", !watching)?;
+            health::issue(&db, "filesystem", "watch", watcher.is_none())?;
             let ok = walk(&db, c, dir).unwrap_or(false);
             health::issue(&db, "filesystem", "scan", !ok)?;
             if health::periodic(&db, c).is_err() {
@@ -280,8 +282,18 @@ pub fn daemon(c: &Value) -> Result<()> {
             }
             last = Some(Instant::now());
         }
-        for p in rx.try_iter() {
-            due.insert(p, Instant::now());
+        for result in rx.try_iter() {
+            match result {
+                Ok(event) => {
+                    for p in event.paths {
+                        due.insert(p, Instant::now());
+                    }
+                }
+                Err(_) => {
+                    health::issue(&db, "filesystem", "watch", true)?;
+                    watcher = None;
+                }
+            }
         }
         due.retain(|p, t| {
             if t.elapsed().as_secs() < 20 {

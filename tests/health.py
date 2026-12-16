@@ -126,12 +126,17 @@ with tempfile.TemporaryDirectory() as tmp:
         check(False)
         assert b"attention=false" in run("status").stdout
         assert db.execute("select count(*) from events").fetchone()[0] == 0
+        assert run("hook","stop",data=data).returncode==0
         sessions.chmod(0)
         try:
             check(False)
-            assert b"issue=filesystem" in run("status").stdout
+            out=run("status").stdout
+            assert b"issue=filesystem" in out and b"issue=metadata" in out
+            assert db.execute("select count(*) from events").fetchone()[0] == 1
         finally:
             sessions.chmod(0o700)
+        db.execute("update event_retry set due=0")
+        db.commit()
         check(False)
         assert b"attention=false" in run("status").stdout
         print("PASS: file and directory denial and recovery")
