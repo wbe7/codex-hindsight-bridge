@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 
 P = pathlib.Path
@@ -207,6 +208,46 @@ with (
     run("audit", sid)
     assert b"issue=integrity" not in run("status").stdout
     assert len(posts) == before
+
+    # Trigger the scheduled GET with real SQLite state. No manual audit command.
+    db.execute("update audits set due=0, result='waiting'")
+    db.execute("insert into issues(kind,subject) values ('schema',?)", (sid,))
+    db.commit()
+    daemon = subprocess.Popen([binary, "daemon"], env=dict(os.environ, BRIDGE_HOME=tmp))
+    try:
+        for _ in range(100):
+            if db.execute("select generation from scan_pass").fetchone():
+                break
+            time.sleep(.05)
+        assert db.execute("select result from audits").fetchone() == ("ok",)
+        assert not db.execute("select 1 from issues where kind='schema'").fetchone()
+        assert len(posts) == before
+    finally:
+        daemon.terminate()
+        daemon.wait(timeout=5)
+
+    # A malformed row must stop before advancing the cursor, even in a mixed batch.
+    pos = path.stat().st_size
+    for stamp, block, phase in [
+        ("", dict(type="text", text="lost"), "final_answer"),
+        ("2026-02-01", dict(type="output_text_v2", value="lost"), "final_answer"),
+        ("2026-02-01", dict(type="text", text="lost"), "future_phase"),
+    ]:
+        with path.open("a") as f:
+            f.write(json.dumps(dict(timestamp=stamp, type="response_item", payload=dict(
+                type="message", role="assistant", phase=phase, content=[block]))) + "\n")
+        assert run("tick", path, check=False).returncode
+        assert db.execute("select pos from sessions").fetchone() == (pos,)
+        assert b"issue=transcript" in run("status").stdout
+        assert len(posts) == before
+        with path.open("r+b") as f:
+            f.truncate(pos)
+    add("unrelated_technical_event")
+    tick()
+    assert b"issue=transcript" not in run("status").stdout
+    assert b"issue=schema" not in run("status").stdout
+    assert len(posts) == before
+    print("PASS: automatic audit, schema migration, cursor safety and recovery")
 
     # A slow prior job must never be resubmitted or bypassed.
     status = "pending"

@@ -2,6 +2,8 @@ use super::*;
 
 pub fn init(db: &Connection) -> Result<()> {
     db.execute_batch("
+ CREATE TABLE IF NOT EXISTS scan_pass(id INTEGER PRIMARY KEY, generation INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS event_retry(path TEXT PRIMARY KEY, due INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS timing(op TEXT PRIMARY KEY,queued INTEGER DEFAULT(unixepoch()),started INTEGER,mergeable INTEGER DEFAULT 0);
  CREATE TABLE IF NOT EXISTS metrics(at INTEGER DEFAULT(unixepoch()),sent INTEGER DEFAULT 0,bytes INTEGER DEFAULT 0,skipped INTEGER DEFAULT 0,delay INTEGER DEFAULT 0,merged INTEGER DEFAULT 0);
  CREATE TABLE IF NOT EXISTS sample(seq INTEGER PRIMARY KEY,id TEXT,digest TEXT);
@@ -158,6 +160,8 @@ pub fn audit(db: &Connection, c: &Value, id: &str) -> Result<()> {
 }
 pub fn periodic(db: &Connection, c: &Value) -> Result<()> {
     db.execute("DELETE FROM metrics WHERE at<unixepoch()-172800", [])?;
+    // In 0.1.2 unknown technical events left permanent alerts.
+    db.execute("DELETE FROM issues WHERE kind='schema'", [])?;
     issue(db, "configuration", "hooks", !compatible(c))?;
     let next: Option<String> = db
         .query_row(

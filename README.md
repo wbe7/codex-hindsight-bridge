@@ -50,7 +50,13 @@ By default only events timestamped at or after cutover are eligible. The optiona
 * New commentary-only batches waiting behind another job may merge for five minutes, within the usual size and row limits. This adds no timer to the first submission. Once the first attempt starts, the payload is frozen. Upgraded jobs, user turns and final answers are excluded from this merge.
 * The worker keeps canonical BLAKE3 digests of up to 100 recently confirmed rows per session starting with this version. A changed session becomes eligible for a GET five minutes after confirmation, at most hourly after success. One due document is checked per two-minute scan. Each GET fetches the document (128 MiB response limit). A missing row, duplicate, changed order or intervening extra row fails verification. Failures retry after ten minutes with exponential backoff up to a day. Two failures raise an issue. A successful check clears it. Checks do not run inference or repair history. They cannot detect omissions before enqueue, changes outside the sample, or extra rows beyond the sample boundaries.
 * The daemon checks hook commands, connector scripts, bank routing and the official session writer setting during scans. Changes in transcript structure are checked when reading new events. This cannot prove that a running Desktop process loaded or trusted the commands. Inspect local markers and Codex hook settings if in doubt.
-* Status includes rolling 24-hour acknowledged rows, JSONL bytes, filtered events, saved requests and queue-to-acknowledgement delay in seconds. Measurements start on upgrade. Persistent errors may also produce a SessionStart warning. A schema issue records an unexpected event for review. No payload is included in diagnostics.
+* Status includes rolling 24-hour acknowledged rows, JSONL bytes, filtered events, saved requests and queue-to-acknowledgement delay in seconds. Measurements start on upgrade. Persistent errors may also produce a SessionStart warning. Unknown technical events increment the unknown counter. No payload is included in diagnostics.
+
+## Changes in 0.1.3
+
+Unknown message blocks, unsupported assistant phases and missing message timestamps pause ingestion of that rollout before committing the batch. Known images and other non-text inputs are skipped. A successful read clears the transcript issue. Unfamiliar technical events alone do not produce recurring startup warnings. The first scan removes stale schema alerts from 0.1.2.
+
+The worker keeps failed Stop paths for retry after 30 seconds. A missing path, a transcript read failure, an incomplete directory scan and watcher registration failures are reported separately. A failed hook reports its mode until that mode succeeds again. Check the affected file or connector before taking action. No automatic rewrite of the original rollout is performed.
 
 ## Operating the bridge
 

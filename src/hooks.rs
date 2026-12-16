@@ -44,15 +44,39 @@ fn mark(mode: &str, input: &str, outcome: &str) {
 }
 
 pub fn hook(c: &Value, mode: &str) -> Result<()> {
+    ensure!(matches!(mode, "start" | "prompt" | "stop"), "invalid hook");
+    let result = run_hook(c, mode);
+    if let Ok(db) = store::open(c) {
+        health::issue(&db, "hook", mode, result.is_err())?;
+    }
+    result
+}
+fn run_hook(c: &Value, mode: &str) -> Result<()> {
     let input = std::io::read_to_string(std::io::stdin())?;
+    let v: Value = serde_json::from_str(&input)?;
+    ensure!(v.is_object(), "invalid hook input");
     if mode == "stop" {
-        let v: Value = serde_json::from_str(&input)?;
-        if let Some(path) = v["transcript_path"].as_str() {
-            let db = store::open(c)?;
-            db.execute("INSERT OR IGNORE INTO events VALUES(?)", [path])?;
-            let _ = UnixDatagram::unbound()?.send_to(b"sync", socket());
-            mark(mode, &input, "registered");
-        }
+        let path = Path::new(
+            v["transcript_path"]
+                .as_str()
+                .context("missing transcript_path")?,
+        );
+        ensure!(
+            path.is_absolute()
+                && path.starts_with(setting(c, "sessions")?)
+                && !path
+                    .components()
+                    .any(|x| matches!(x, std::path::Component::ParentDir))
+                && path.extension().is_some_and(|x| x == "jsonl"),
+            "invalid transcript_path"
+        );
+        let db = store::open(c)?;
+        db.execute(
+            "INSERT OR IGNORE INTO events VALUES(?)",
+            [path.to_str().context("non UTF-8 path")?],
+        )?;
+        let _ = UnixDatagram::unbound()?.send_to(b"sync", socket());
+        mark(mode, &input, "registered");
         return Ok(());
     }
     let script = match mode {
@@ -82,6 +106,19 @@ pub fn hook(c: &Value, mode: &str) -> Result<()> {
     } else {
         serde_json::from_slice(&out.stdout)?
     };
+    ensure!(
+        v.is_object()
+            && v.get("systemMessage").is_none_or(Value::is_string)
+            && v.get("hookSpecificOutput").is_none_or(
+                |o| o.is_object() && o.get("additionalContext").is_none_or(Value::is_string)
+            ),
+        "invalid recall output"
+    );
+    if mode == "start"
+        && let Ok(db) = store::open(c)
+    {
+        health::issue(&db, "hook", mode, false)?;
+    }
     let had_notice = v.get("systemMessage").is_some();
     quiet(&mut v);
     mark(
@@ -155,13 +192,45 @@ fn consider(db: &Connection, c: &Value, path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn walk(db: &Connection, c: &Value, path: &Path) -> Result<()> {
-    for e in fs::read_dir(path)?.flatten() {
-        if e.file_type()?.is_dir() {
-            walk(db, c, &e.path())?
-        } else if e.file_type()?.is_file() {
-            let _ = consider(db, c, &e.path());
+fn walk(db: &Connection, c: &Value, path: &Path) -> Result<bool> {
+    let mut ok = true;
+    for entry in fs::read_dir(path)? {
+        let Ok(e) = entry else {
+            ok = false;
+            continue;
+        };
+        match e.file_type() {
+            Ok(t) if t.is_dir() => ok &= walk(db, c, &e.path()).unwrap_or(false),
+            Ok(t) if t.is_file() => ok &= consider(db, c, &e.path()).is_ok(),
+            Err(_) => ok = false,
+            _ => {}
         }
+    }
+    Ok(ok)
+}
+
+fn drain(db: &Connection, c: &Value) -> Result<()> {
+    let mut q=db.prepare("SELECT e.path FROM events e LEFT JOIN event_retry r USING(path) WHERE r.due IS NULL OR r.due<=unixepoch() ORDER BY e.rowid LIMIT 50")?;
+    let paths = q
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for p in paths {
+        let path = Path::new(&p);
+        let key = blake3::hash(p.as_bytes()).to_hex();
+        let missing = matches!(fs::metadata(path),Err(e) if e.kind()==std::io::ErrorKind::NotFound);
+        let failed = missing || store::ingest(db, c, path).is_err();
+        let tx = db.unchecked_transaction()?;
+        health::issue(&tx, "missing-path", &key[..16], missing)?;
+        if failed {
+            tx.execute(
+                "INSERT OR REPLACE INTO event_retry VALUES(?,unixepoch()+30)",
+                [&p],
+            )?;
+        } else {
+            tx.execute("DELETE FROM event_retry WHERE path=?", [&p])?;
+            tx.execute("DELETE FROM events WHERE path=?", [&p])?;
+        }
+        tx.commit()?;
     }
     Ok(())
 }
@@ -185,15 +254,23 @@ pub fn daemon(c: &Value) -> Result<()> {
             }
         }
     })?;
-    watcher.watch(dir, RecursiveMode::Recursive)?;
+    let mut watching = false;
     let mut due = std::collections::HashMap::new();
     let mut last = None;
     let mut last_warning = Instant::now() - Duration::from_secs(3600);
     loop {
+        let mut scanned = false;
         if last.is_none_or(|t: Instant| t.elapsed().as_secs() >= 120) {
-            walk(&db, c, dir)?;
+            if !watching {
+                watching = watcher.watch(dir, RecursiveMode::Recursive).is_ok();
+            }
+            health::issue(&db, "filesystem", "watch", !watching)?;
+            let ok = walk(&db, c, dir).unwrap_or(false);
+            health::issue(&db, "filesystem", "scan", !ok)?;
             if health::periodic(&db, c).is_err() {
                 eprintln!("health check failed");
+            } else {
+                scanned = true;
             }
             last = Some(Instant::now());
         }
@@ -204,19 +281,14 @@ pub fn daemon(c: &Value) -> Result<()> {
             if t.elapsed().as_secs() < 20 {
                 return true;
             }
-            let _ = consider(&db, c, p);
+            if consider(&db, c, p).is_err() && !matches!(p.try_exists(), Ok(false)) {
+                let _ = health::issue(&db, "filesystem", "scan", true);
+            }
             false
         });
-        let mut q = db.prepare("SELECT path FROM events LIMIT 50")?;
-        let paths = q
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for p in paths {
-            if Path::new(&p).exists() {
-                store::ingest(&db, c, Path::new(&p))
-                    .unwrap_or_else(|_| eprintln!("event: cannot ingest"));
-            }
-            db.execute("DELETE FROM events WHERE path=?", [p])?;
+        drain(&db, c)?;
+        if scanned {
+            db.execute("INSERT INTO scan_pass VALUES(1,1) ON CONFLICT(id) DO UPDATE SET generation=generation+1",[])?;
         }
         api::tick(&db, c)?;
         if last_warning.elapsed().as_secs() > 600 && health::attention(&db)? {

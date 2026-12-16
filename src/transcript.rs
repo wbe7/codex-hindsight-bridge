@@ -210,9 +210,6 @@ pub fn scan(path: &Path, start: u64, guard: &str, since: &str) -> Result<Option<
         }
         end += n as u64;
         let v: Value = serde_json::from_str(&line)?;
-        if v["timestamp"].as_str().is_some_and(|t| t < since) {
-            continue;
-        }
         let p = &v["payload"];
         let blocks = if v["type"] == "response_item"
             && p["type"] == "message"
@@ -224,11 +221,33 @@ pub fn scan(path: &Path, start: u64, guard: &str, since: &str) -> Result<Option<
         } else {
             None
         };
-        if let Some(blocks) = blocks {
+        if blocks.is_some() {
             ensure!(
-                v["timestamp"].as_str().is_some_and(|t| !t.is_empty()),
+                v["timestamp"]
+                    .as_str()
+                    .is_some_and(|t| !t.trim().is_empty()),
                 "message timestamp missing"
             );
+        }
+        if v["timestamp"].as_str().is_some_and(|t| t < since) {
+            continue;
+        }
+        if let Some(blocks) = blocks {
+            if p["role"] == "assistant" {
+                for k in ["phase", "channel"] {
+                    ensure!(p[k].is_null() || p[k].is_string(), "invalid message phase");
+                }
+                if !allowed_phase(p) {
+                    ensure!(
+                        ["phase", "channel"]
+                            .iter()
+                            .any(|k| matches!(p[*k].as_str(), Some("analysis" | "reasoning"))),
+                        "unknown assistant phase"
+                    );
+                    skipped += 1;
+                    continue;
+                }
+            }
             let parts = blocks.as_array().context("unrecognized message content")?;
             for part in parts {
                 if matches!(
@@ -236,8 +255,21 @@ pub fn scan(path: &Path, start: u64, guard: &str, since: &str) -> Result<Option<
                     Some("text" | "input_text" | "output_text")
                 ) {
                     ensure!(part["text"].is_string(), "invalid text");
-                } else if part.get("text").is_some() {
-                    bail!("unknown text block");
+                } else {
+                    ensure!(
+                        matches!(
+                            part["type"].as_str(),
+                            Some(
+                                "image"
+                                    | "input_image"
+                                    | "output_image"
+                                    | "local_image"
+                                    | "mention"
+                                    | "skill"
+                            )
+                        ) && part.get("text").is_none(),
+                        "unknown content block"
+                    );
                 }
             }
         }

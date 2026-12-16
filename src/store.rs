@@ -81,7 +81,6 @@ fn read_delta(db: &Connection, c: &Value, path: &Path) -> Result<()> {
         tx.execute("INSERT INTO metrics(skipped) VALUES(?)", [s.skipped])?;
     }
     if s.unknown > 0 {
-        health::issue(&tx, "schema", &s.id, true)?;
         eprintln!("unrecognized events: {}", s.unknown);
     }
     // Coalesce only new standalone commentary behind an earlier job.
