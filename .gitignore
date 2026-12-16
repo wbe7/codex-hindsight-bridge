@@ -1,0 +1,9 @@
+/target/
+__pycache__/
+*.db*
+*.jsonl
+*.log
+.env*
+config.json
+*.plist
+.DS_Store
